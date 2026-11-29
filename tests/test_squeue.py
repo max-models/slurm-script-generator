@@ -1638,3 +1638,131 @@ def test_cli_stats_user_shows_highlights():
 def test_cli_stats_no_user_omits_highlights():
     output = _run_main([], entry=main_stats, prog="slurm-stats")
     assert "Longest running" not in output
+
+
+# ---------------------------------------------------------------------------
+# task_states — the tasks of job arrays
+# ---------------------------------------------------------------------------
+
+
+def _array_commands(sacct="", squeue="", squeue_returncode=0):
+    """subprocess.run stand-in answering sacct and squeue with the given lines."""
+
+    def run(cmd, **kwargs):
+        if cmd[0] == "sacct":
+            return _mock_run(stdout=sacct)
+        return _mock_run(stdout=squeue, returncode=squeue_returncode)
+
+    return run
+
+
+def _both_available(name):
+    return f"/usr/bin/{name}" if name in ("sacct", "squeue") else None
+
+
+@pytest.mark.parametrize(
+    "spec, expected",
+    [
+        ("3", [3]),
+        ("[4-6]", [4, 5, 6]),
+        ("[1,3,5-7%2]", [1, 3, 5, 6, 7]),
+        ("[0-10:5]", [0, 5, 10]),
+        ("[7-5]", []),
+        ("[a-b]", []),
+        ("[1-4:0]", []),
+    ],
+)
+def test_expand_task_spec(spec, expected):
+    from slurm_script_generator.squeue import _expand_task_spec
+
+    assert _expand_task_spec(spec) == expected
+
+
+def test_task_states_from_accounting():
+    from slurm_script_generator.squeue import task_states
+
+    sacct = (
+        "1001_1|COMPLETED\n"
+        "1001_2|FAILED\n"
+        "1001_3|CANCELLED by 1234\n"
+        "1001_2.batch|FAILED\n"  # a step: ignored even without -X
+        "1001_[4-6%2]|PENDING\n"
+        "1002|COMPLETED\n"  # not an array
+        "999_1|COMPLETED\n"  # not asked for
+        "garbage\n"
+    )
+    with (
+        patch("shutil.which", side_effect=_both_available),
+        patch("subprocess.run", side_effect=_array_commands(sacct=sacct)) as run,
+    ):
+        states = task_states([1001, "1002"])
+    assert states == {
+        1001: {
+            1: "COMPLETED",
+            2: "FAILED",
+            3: "CANCELLED",
+            4: "PENDING",
+            5: "PENDING",
+            6: "PENDING",
+        },
+        1002: {},
+    }
+    sacct_cmd = run.call_args_list[0].args[0]
+    assert sacct_cmd[:3] == ["sacct", "-j", "1001,1002"] and "-X" in sacct_cmd
+
+
+def test_task_states_queue_overrides_lagging_accounting():
+    from slurm_script_generator.squeue import task_states
+
+    with (
+        patch("shutil.which", side_effect=_both_available),
+        patch(
+            "subprocess.run",
+            side_effect=_array_commands(
+                sacct="1001_1|PENDING\n1001_2|COMPLETED\n",
+                squeue="1001_1|RUNNING\n1001_[3-4]|PENDING\n",
+            ),
+        ),
+    ):
+        assert task_states(1001) == {
+            1001: {1: "RUNNING", 2: "COMPLETED", 3: "PENDING", 4: "PENDING"}
+        }
+
+
+def test_task_states_without_accounting_uses_the_queue():
+    from slurm_script_generator.squeue import task_states
+
+    with (
+        patch(
+            "shutil.which",
+            side_effect=lambda name: "/usr/bin/squeue" if name == "squeue" else None,
+        ),
+        patch(
+            "subprocess.run", side_effect=_array_commands(squeue="1001_2|RUNNING\n")
+        ) as run,
+    ):
+        assert task_states(1001) == {1001: {2: "RUNNING"}}
+    assert [c.args[0][0] for c in run.call_args_list] == ["squeue"]
+
+
+def test_task_states_tolerates_missing_and_failing_commands():
+    from slurm_script_generator.squeue import task_states
+
+    assert task_states([]) == {}
+    assert task_states("not-a-job") == {}
+    with patch("shutil.which", return_value=None):
+        assert task_states(1001) == {1001: {}}
+    with (
+        patch("shutil.which", side_effect=_both_available),
+        patch("subprocess.run", side_effect=OSError("boom")),
+    ):
+        assert task_states(1001) == {1001: {}}
+    # squeue fails once the job has left the queue: accounting still counts
+    with (
+        patch("shutil.which", side_effect=_both_available),
+        patch(
+            "subprocess.run",
+            side_effect=_array_commands(sacct="1001_1|TIMEOUT\n", squeue_returncode=1),
+        ),
+    ):
+        assert task_states(1001) == {1001: {1: "TIMEOUT"}}

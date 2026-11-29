@@ -38,3 +38,9 @@ jobs:
         run: |
           generate-slurm-script -D ./ -J test_slurm --nodes 16 --ntasks-per-node 72 --mail-type=ALL --mail-user=userid@example.mpg.de --time=12:00:00 --modules intel/21.2.0 impi/2021.2 --output-path batch_script.sh
           sbatch batch_script.sh
+
+      # Three run directories as one job array; one task fails once and is
+      # submitted again (tests/integration/run_set_on_slurm.py).
+      - name: Run directories as a job array
+        run: |
+          python tests/integration/run_set_on_slurm.py

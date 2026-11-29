@@ -253,6 +253,129 @@ def job_state(job_id: Union[int, str], timeout: float = 30.0) -> Optional[str]:
     return job_states([parsed], timeout=timeout).get(parsed)
 
 
+def _expand_task_spec(spec: str) -> List[int]:
+    """Expand the task part of an array job ID into task IDs.
+
+    ``'3'`` is one task; a pending remainder is printed in brackets, with
+    ranges, an optional step and an optional throttle: ``'[4-9]'``,
+    ``'[1,3,5-7%2]'``, ``'[0-10:2]'``. Anything unparseable gives no tasks.
+    """
+    spec = spec.strip()
+    if spec.startswith("["):
+        spec = spec.strip("[]")
+    spec = spec.split("%")[0]
+    tasks: List[int] = []
+    for part in spec.split(","):
+        part, _, step = part.partition(":")
+        first, _, last = part.partition("-")
+        try:
+            start = int(first)
+            stop = int(last) if last else start
+            stride = int(step) if step else 1
+        except ValueError:
+            return []
+        if stride < 1 or stop < start:
+            return []
+        tasks.extend(range(start, stop + 1, stride))
+    return tasks
+
+
+def _parse_task_lines(
+    output: str, states: Dict[int, Dict[int, str]], overwrite: bool
+) -> None:
+    """Fill *states* from ``<job>_<tasks>|<state>`` lines, in place.
+
+    Lines of job steps (``12345_3.batch``) and of jobs that are not arrays are
+    skipped, as are jobs that were not asked for.
+    """
+    for line in output.splitlines():
+        parts = line.strip().split("|")
+        if len(parts) < 2 or "." in parts[0] or "_" not in parts[0]:
+            continue
+        base, _, spec = parts[0].strip().partition("_")
+        state = _normalize_sacct_state(parts[1])
+        if not base.isdigit() or int(base) not in states or not state:
+            continue
+        for task in _expand_task_spec(spec):
+            if overwrite or task not in states[int(base)]:
+                states[int(base)][task] = state.split()[0]
+
+
+def task_states(
+    job_ids: Union[int, str, List[Union[int, str]]], timeout: float = 30.0
+) -> Dict[int, Dict[int, str]]:
+    """Return the states of the tasks of job arrays.
+
+    :func:`job_states` folds the tasks of an array into one state per job;
+    this keeps them apart, which is what tells the one failed task of an array
+    from the ninety-nine that finished. The states come from SLURM accounting
+    (one ``sacct`` call) and, for the tasks still in the queue, from one
+    ``squeue`` call, which is authoritative for those: accounting can lag
+    behind the queue, and on a system without accounting the queue is all
+    there is.
+
+    Parameters
+    ----------
+    job_ids : int, str, or list of int/str
+        The IDs of the array jobs to look up.
+    timeout : float
+        Seconds to wait for ``sacct`` and for ``squeue``. Defaults to 30.
+
+    Returns
+    -------
+    dict of int -> dict of int -> str
+        For each requested job, the state of each task that is known, by task
+        ID: ``'PENDING'``, ``'RUNNING'``, ``'COMPLETED'``, ``'FAILED'``,
+        ``'TIMEOUT'``, ... A task that is missing is one whose state cannot be
+        determined (it has left the queue and there is no accounting, or
+        neither command is available); this is *not* evidence of failure.
+
+    See Also
+    --------
+    job_states : One state per job, for jobs that are not arrays.
+
+    Examples
+    --------
+    >>> task_states(12345)
+    {12345: {1: 'COMPLETED', 2: 'FAILED', 3: 'RUNNING', 4: 'PENDING'}}
+    """
+    if not isinstance(job_ids, list):
+        job_ids = [job_ids]
+    states: Dict[int, Dict[int, str]] = {}
+    for jid in job_ids:
+        parsed = _base_job_id(str(jid))
+        if parsed is not None:
+            states.setdefault(parsed, {})
+    if not states:
+        return states
+    id_list = ",".join(str(i) for i in states)
+    commands = [
+        # allocations only (-X): no lines for the steps of each task
+        (
+            "sacct",
+            ["-j", id_list, "-X", "--format=JobID,State", "--noheader", "--parsable2"],
+        ),
+        # the tasks in the queue; squeue fails if none of the jobs is left
+        ("squeue", ["--noheader", "-j", id_list, "--format=%i|%T"]),
+    ]
+    for program, arguments in commands:
+        if not shutil.which(program):
+            continue
+        try:
+            result = subprocess.run(
+                [program, *arguments],
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=timeout,
+            )
+        except (OSError, subprocess.SubprocessError):
+            continue
+        if result.returncode == 0:
+            _parse_task_lines(result.stdout, states, overwrite=program == "squeue")
+    return states
+
+
 @dataclass
 class SQueueJob:
     """A single job entry from the SLURM queue."""
