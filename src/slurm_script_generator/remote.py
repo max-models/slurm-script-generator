@@ -9,6 +9,12 @@ The host and remote directory come from flags, the ``SLURM_REMOTE_HOST`` and
 ``SLURM_REMOTE_DIR`` environment variables, or a ``slurm-remote.json`` file in
 the project directory, in that order of precedence. SSH connections are
 multiplexed (``ControlMaster``) so that you authenticate once, also with 2FA.
+
+On top of this core, :mod:`slurm_script_generator.remote_env` builds a virtual
+environment on the cluster, :mod:`slurm_script_generator.remote_session` holds
+an allocation for fast repeated runs, :mod:`slurm_script_generator.remote_test`
+runs a test suite from named profiles (also sharded, or on file changes) and
+:mod:`slurm_script_generator.remote_doctor` checks the setup.
 """
 
 import argparse
@@ -34,10 +40,14 @@ DEFAULT_EXCLUDES = (
     "node_modules",
     "build",
     "*.egg-info",
+    ".slurm-remote-session",
 )
 
 # Polling faster than this loads the SLURM controller; many sites forbid it.
 MIN_POLL_INTERVAL = 15
+
+# Seconds to let the last log lines arrive before streaming stops.
+FOLLOW_GRACE = 2
 
 # Job states in which the job will not change any more.
 FINAL_STATES = frozenset(
@@ -69,6 +79,15 @@ class RemoteConfig:
         use_gitignore: Whether the sync also skips what ``.gitignore`` ignores.
         multiplex: Whether to reuse one ssh connection for all calls.
         poll_interval: Seconds between status checks while waiting.
+        shebang: First line of generated batch scripts; use ``#!/bin/bash -l``
+            where ``module`` is only available in login shells.
+        env: Environment to build on the cluster (see
+            :mod:`slurm_script_generator.remote_env`); empty for none.
+        profiles: Named test profiles (see
+            :mod:`slurm_script_generator.remote_test`).
+        default_profile: Profile used by ``test`` without ``--profile``.
+        srun_options: Options of the ``srun`` that runs a command inside a
+            held session allocation.
     """
 
     host: str
@@ -77,7 +96,12 @@ class RemoteConfig:
     setup: list[str] = field(default_factory=list)
     use_gitignore: bool = True
     multiplex: bool = True
-    poll_interval: int = 30
+    poll_interval: int = MIN_POLL_INTERVAL
+    shebang: str = "#!/bin/bash"
+    env: dict = field(default_factory=dict)
+    profiles: dict = field(default_factory=dict)
+    default_profile: str | None = None
+    srun_options: list[str] = field(default_factory=lambda: ["--overlap", "--whole"])
 
     def __post_init__(self) -> None:
         """Enforce the minimum polling interval."""
@@ -201,14 +225,25 @@ def rsync_command(
     return command
 
 
+# With --dry-run the commands are printed instead of run.
+DRY_RUN = False
+
+
 def run(
     command: list[str], capture: bool = False, input_text: str | None = None
 ) -> subprocess.CompletedProcess:
     """Run a command, optionally capturing text output.
 
+    With ``--dry-run`` the command is printed, not run, and a job id of 0 is
+    reported as its output.
+
     Raises:
         RuntimeError: If the executable (ssh or rsync) is not installed.
     """
+    if DRY_RUN:
+        note = f"  # stdin: {len(input_text)} bytes" if input_text else ""
+        print(f"+ {shlex.join(command)}{note}", flush=True)
+        return subprocess.CompletedProcess(command, 0, stdout="0\n", stderr="")
     try:
         return subprocess.run(
             command, text=True, capture_output=capture, check=False, input=input_text
@@ -265,13 +300,19 @@ def parse_job_id(output: str) -> int:
     return int(match.group(1))
 
 
-def make_command_script(script_text: str, command: str, setup: list[str]) -> str:
+def make_command_script(
+    script_text: str,
+    command: str,
+    setup: list[str],
+    shebang: str = "#!/bin/bash",
+) -> str:
     """Build a batch script that runs *command* with the pragmas of a script.
 
     Args:
         script_text: Text of the batch script whose ``#SBATCH`` lines to keep.
         command: The shell command to run instead of the script's body.
         setup: Lines to put before the command.
+        shebang: The first line of the script.
 
     Returns:
         The text of the new batch script.
@@ -279,7 +320,7 @@ def make_command_script(script_text: str, command: str, setup: list[str]) -> str
     pragmas = [
         line for line in script_text.splitlines() if line.strip().startswith("#SBATCH")
     ]
-    lines = ["#!/bin/bash", *pragmas, "set -e", *setup, command]
+    lines = [shebang, *pragmas, "set -e", *setup, command]
     return "\n".join(lines) + "\n"
 
 
@@ -289,6 +330,7 @@ def submit(
     script: str | None = None,
     delete: bool = False,
     script_text: str | None = None,
+    do_sync: bool = True,
 ) -> int:
     """Sync the project and submit a batch script there.
 
@@ -299,6 +341,7 @@ def submit(
         delete: Remove remote files that no longer exist locally.
         script_text: The text of a batch script to submit through standard
             input instead of *script*, so that no file is created anywhere.
+        do_sync: Whether to sync the project first; false if already done.
 
     Returns:
         The job id.
@@ -306,7 +349,7 @@ def submit(
     Raises:
         RuntimeError: If syncing or submitting fails.
     """
-    if sync(config, project_dir, delete=delete) != 0:
+    if do_sync and sync(config, project_dir, delete=delete) != 0:
         raise RuntimeError("rsync failed.")
     target = project_path(config, project_dir)
     if script_text is None:
@@ -361,7 +404,14 @@ def job_log_path(config: RemoteConfig, project_dir: str, job_id: int) -> str:
     return f"{project_path(config, project_dir)}/slurm-{job_id}.out"
 
 
-def wait(config: RemoteConfig, job_id: int, sleep=time.sleep, report=None) -> str:
+def wait(
+    config: RemoteConfig,
+    job_id: int,
+    sleep=None,
+    report=None,
+    on_state=None,
+    stop_at: frozenset[str] = frozenset(),
+) -> str:
     """Poll a job until it reaches a final state.
 
     Args:
@@ -369,10 +419,13 @@ def wait(config: RemoteConfig, job_id: int, sleep=time.sleep, report=None) -> st
         job_id: The job to follow.
         sleep: Function used to wait, replaceable in tests.
         report: Function used to print state changes.
+        on_state: Function called with the state whenever it changes.
+        stop_at: Extra states at which to return, e.g. ``{"RUNNING"}``.
 
     Returns:
-        The final state.
+        The final state, or the state in *stop_at* that was reached.
     """
+    sleep = sleep or time.sleep
     report = report or (lambda message: print(message, flush=True))
     last = None
     while True:
@@ -380,7 +433,9 @@ def wait(config: RemoteConfig, job_id: int, sleep=time.sleep, report=None) -> st
         if state != last:
             report(f"Job {job_id}: {state}")
             last = state
-        if state.split()[0] in FINAL_STATES:
+            if on_state:
+                on_state(state)
+        if state.split()[0] in FINAL_STATES or state in stop_at:
             return state
         sleep(config.poll_interval)
 
@@ -452,6 +507,35 @@ def cmd_fetch(args, config) -> int:
     return fetch(config, args.project, args.paths)
 
 
+def build_pragmas(
+    sbatch: str | list[str] | None, script_path: str | None = None
+) -> str:
+    """Build the text of a batch script from ``generate-slurm-script`` options.
+
+    Args:
+        sbatch: The options, as one string or a list of arguments.
+        script_path: A batch script whose pragmas and body to start from.
+
+    Returns:
+        The script text, without header comment.
+    """
+    from slurm_script_generator.main import add_args_to_script
+    from slurm_script_generator.main import build_parser as build_pragma_parser
+    from slurm_script_generator.slurm_script import SlurmScript
+
+    arguments = shlex.split(sbatch) if isinstance(sbatch, str) else list(sbatch or [])
+    script = SlurmScript.read_script(path=script_path) if script_path else SlurmScript()
+    add_args_to_script(script, build_pragma_parser().parse_args(arguments))
+    return script.to_string(include_header=False)
+
+
+def setup_lines(config: RemoteConfig, project_dir: str) -> list[str]:
+    """Return the lines that prepare a job: the environment, then ``setup``."""
+    from slurm_script_generator import remote_env
+
+    return [*remote_env.activation_lines(config, project_dir), *config.setup]
+
+
 def build_run_script(args, config) -> tuple[str | None, str | None]:
     """Decide what ``run`` submits.
 
@@ -468,25 +552,162 @@ def build_run_script(args, config) -> tuple[str | None, str | None]:
     Raises:
         ValueError: If neither a script, options nor a command is given.
     """
-    sbatch_args = shlex.split(args.sbatch) if args.sbatch else []
-    if not args.command and not sbatch_args:
+    if not args.command and not args.sbatch:
         if not args.script:
             raise ValueError("Give a script, --sbatch options or a command after --.")
         return args.script, None
 
-    from slurm_script_generator.main import add_args_to_script
-    from slurm_script_generator.main import build_parser as build_pragma_parser
-    from slurm_script_generator.slurm_script import SlurmScript
-
-    if args.script:
-        script = SlurmScript.read_script(path=os.path.join(args.project, args.script))
-    else:
-        script = SlurmScript()
-    add_args_to_script(script, build_pragma_parser().parse_args(sbatch_args))
-    text = script.to_string(include_header=False)
+    path = os.path.join(args.project, args.script) if args.script else None
+    text = build_pragmas(args.sbatch, path)
     if args.command:
-        text = make_command_script(text, shlex.join(args.command), config.setup)
+        text = make_command_script(
+            text,
+            shlex.join(args.command),
+            setup_lines(config, args.project),
+            config.shebang,
+        )
     return None, text
+
+
+class LogFollower:
+    """Stream the stdout file of a running job to the terminal.
+
+    One ``tail -F`` over the multiplexed ssh connection, so following costs no
+    extra polling of the scheduler.
+    """
+
+    def __init__(self, config: RemoteConfig, project_dir: str, job_id: int):
+        """Remember which job log to follow."""
+        self.config = config
+        self.project_dir = project_dir
+        self.job_id = job_id
+        self.process: subprocess.Popen | None = None
+
+    @property
+    def started(self) -> bool:
+        """Whether streaming has begun."""
+        return self.process is not None
+
+    def start(self) -> None:
+        """Start streaming the log from its beginning, once."""
+        if self.started or DRY_RUN:
+            return
+        path = job_log_path(self.config, self.project_dir, self.job_id)
+        command = ssh_command(self.config, f"tail -n +1 -F {remote_quote(path)}")
+        self.process = subprocess.Popen(command, text=True)
+
+    def stop(self, sleep=time.sleep) -> None:
+        """Stop streaming after letting the last lines arrive."""
+        if self.process is None:
+            return
+        sleep(FOLLOW_GRACE)
+        self.process.terminate()
+        self.process.wait()
+
+
+def finish_job(
+    config: RemoteConfig,
+    project_dir: str,
+    job_id: int,
+    state: str,
+    follower: LogFollower | None,
+    lines: int,
+    fetch_paths: list[str],
+) -> int:
+    """Show the log (if not streamed), fetch results and return an exit code."""
+    if follower is not None and follower.started:
+        follower.stop()
+    else:
+        log = job_log_path(config, project_dir, job_id)
+        run(ssh_command(config, f"tail -n {lines} {remote_quote(log)}"))
+    if fetch_paths:
+        fetch(config, project_dir, fetch_paths)
+    return 0 if state.split()[0] == "COMPLETED" else 1
+
+
+def interrupt(config: RemoteConfig, job_id: int, keep: bool) -> int:
+    """Handle Ctrl-C while waiting for a job: cancel it unless *keep*."""
+    if keep:
+        print(f"\nInterrupted: job {job_id} keeps running.", flush=True)
+    else:
+        print(f"\nInterrupted: cancelling job {job_id}.", flush=True)
+        cancel(config, job_id)
+    return 130
+
+
+def run_job(
+    config: RemoteConfig,
+    project_dir: str,
+    script: str | None = None,
+    text: str | None = None,
+    *,
+    delete: bool = False,
+    follow: bool = True,
+    keep: bool = False,
+    lines: int = 50,
+    fetch_paths: list[str] | None = None,
+    use_session: bool = True,
+) -> int:
+    """Sync, prepare the environment, run a script and wait for it.
+
+    The script runs in a held session allocation if there is one (and *text*
+    is given), otherwise as a batch job whose log is streamed while it runs.
+
+    Args:
+        config: The remote configuration.
+        project_dir: Local project directory.
+        script: Path of a batch script in the project.
+        text: Text of a batch script, sent through stdin.
+        delete: Remove remote files that no longer exist locally.
+        follow: Stream the log while the job runs.
+        keep: Keep the job running on Ctrl-C.
+        lines: Log lines to show when the log was not streamed.
+        fetch_paths: Paths to fetch afterwards.
+        use_session: Whether to use a held session allocation if there is one.
+
+    Returns:
+        0 if the job completed, 130 if interrupted, else 1.
+
+    Raises:
+        RuntimeError: If syncing or building the environment fails.
+    """
+    from slurm_script_generator import remote_env, remote_session
+
+    fetch_paths = fetch_paths or []
+    if sync(config, project_dir, delete=delete) != 0:
+        raise RuntimeError("rsync failed.")
+    remote_env.ensure_env(config, project_dir)
+
+    session = None
+    if use_session and text is not None:
+        session = remote_session.active_session(config, project_dir)
+    if session is not None:
+        print(f"Running in session {session}", flush=True)
+        code = remote_session.run_in_session(config, project_dir, session, text)
+        if fetch_paths:
+            fetch(config, project_dir, fetch_paths)
+        return code
+
+    job_id = submit(config, project_dir, script, script_text=text, do_sync=False)
+    print(f"Submitted job {job_id}", flush=True)
+    if DRY_RUN:
+        return 0
+    follower = LogFollower(config, project_dir, job_id) if follow else None
+    try:
+        state = wait(
+            config,
+            job_id,
+            on_state=lambda state: (
+                follower.start() if follower and state == "RUNNING" else None
+            ),
+        )
+        if follower is not None and state in FINAL_STATES:
+            follower.start()  # a job that ended between two polls
+    except KeyboardInterrupt:
+        if follower is not None:
+            follower.stop(sleep=lambda _: None)
+        return interrupt(config, job_id, keep)
+    return finish_job(config, project_dir, job_id, state, follower, lines, fetch_paths)
 
 
 def cmd_cancel(args, config) -> int:
@@ -500,26 +721,60 @@ def cmd_run(args, config) -> int:
     Ctrl-C while waiting cancels the job, unless ``--no-cancel`` is given.
     """
     script, text = build_run_script(args, config)
-    job_id = submit(config, args.project, script, delete=args.delete, script_text=text)
-    print(f"Submitted job {job_id}", flush=True)
-    try:
-        state = wait(config, job_id)
-    except KeyboardInterrupt:
-        if args.no_cancel:
-            print(f"\nInterrupted: job {job_id} keeps running.", flush=True)
-        else:
-            print(f"\nInterrupted: cancelling job {job_id}.", flush=True)
-            cancel(config, job_id)
-        return 130
-    log = job_log_path(config, args.project, job_id)
-    run(ssh_command(config, f"tail -n {args.lines} {remote_quote(log)}"))
-    if args.fetch:
-        fetch(config, args.project, args.fetch)
-    return 0 if state.split()[0] == "COMPLETED" else 1
+    return run_job(
+        config,
+        args.project,
+        script,
+        text,
+        delete=args.delete,
+        follow=not args.no_follow,
+        keep=args.no_cancel,
+        lines=args.lines,
+        fetch_paths=args.fetch,
+        use_session=not args.no_session,
+    )
+
+
+def cmd_clean(args, config) -> int:
+    """Handle ``slurm-remote clean``: remove the remote project directory."""
+    target = project_path(config, args.project)
+    if args.env:
+        target = f"{target}/{config.env.get('path', '.venv')}"
+    name = target.rstrip("/").rsplit("/", 1)[-1]
+    if name in ("", "~", ".", "..") or target in ("/", "~", "~/"):
+        raise ValueError(f"Refusing to remove {target!r}.")
+    if not args.yes and not DRY_RUN:
+        answer = input(f"Remove {config.host}:{target}? [y/N] ")
+        if answer.strip().lower() not in ("y", "yes"):
+            print("Aborted.")
+            return 1
+    result = remote_run(config, f"rm -rf {remote_quote(target)}")
+    if result.returncode != 0:
+        print(result.stderr.strip(), file=sys.stderr)
+    return result.returncode
+
+
+def add_job_options(p: argparse.ArgumentParser) -> None:
+    """Add the options shared by every command that runs a job."""
+    p.add_argument("--no-cancel", action="store_true", help="Keep the job on Ctrl-C.")
+    p.add_argument("--no-follow", action="store_true", help="Do not stream the log.")
+    p.add_argument(
+        "--no-session", action="store_true", help="Ignore a held session allocation."
+    )
+    p.add_argument("--delete", action="store_true", help="Delete remote extras.")
+    p.add_argument("--fetch", nargs="+", default=[], help="Paths to fetch afterwards.")
+    p.add_argument("-n", "--lines", type=int, default=50, help="Log lines to show.")
 
 
 def build_parser() -> argparse.ArgumentParser:
     """Build the argument parser of ``slurm-remote``."""
+    from slurm_script_generator import (
+        remote_doctor,
+        remote_env,
+        remote_session,
+        remote_test,
+    )
+
     parser = argparse.ArgumentParser(
         prog="slurm-remote",
         description="Sync a project to a cluster, submit jobs and follow them over ssh.",
@@ -534,6 +789,11 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--no-multiplex", action="store_true", help="Do not reuse one ssh connection."
+    )
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Print the ssh and rsync commands instead of running them.",
     )
     sub = parser.add_subparsers(dest="action", required=True)
 
@@ -583,11 +843,43 @@ def build_parser() -> argparse.ArgumentParser:
             "to the pragmas of SCRIPT, if given."
         ),
     )
-    p.add_argument("--no-cancel", action="store_true", help="Keep the job on Ctrl-C.")
-    p.add_argument("--delete", action="store_true", help="Delete remote extras.")
-    p.add_argument("--fetch", nargs="+", default=[], help="Paths to fetch afterwards.")
-    p.add_argument("-n", "--lines", type=int, default=50, help="Log lines to show.")
+    add_job_options(p)
     p.set_defaults(func=cmd_run)
+
+    p = sub.add_parser(
+        "env", help="Build the virtual environment on the cluster if it is stale."
+    )
+    p.add_argument("--rebuild", action="store_true", help="Build from scratch.")
+    p.set_defaults(func=remote_env.cmd_env)
+
+    p = sub.add_parser(
+        "test",
+        help="Run the tests of a profile on the cluster.",
+        description="Arguments after '--' are appended to the profile's command.",
+    )
+    remote_test.add_test_options(p)
+    p.set_defaults(func=remote_test.cmd_test)
+
+    p = sub.add_parser("watch", help="Run the tests again whenever a file changes.")
+    remote_test.add_test_options(p)
+    p.add_argument(
+        "--interval", type=float, default=1.0, help="Seconds between file checks."
+    )
+    p.set_defaults(func=remote_test.cmd_watch)
+
+    p = sub.add_parser("session", help="Hold an allocation for fast repeated runs.")
+    p.add_argument("session_action", choices=["start", "stop", "status"])
+    p.add_argument("--sbatch", metavar="OPTIONS", help="Resources of the allocation.")
+    p.add_argument("-p", "--profile", help="Take the resources from a profile.")
+    p.set_defaults(func=remote_session.cmd_session)
+
+    p = sub.add_parser("doctor", help="Check the setup.")
+    p.set_defaults(func=remote_doctor.cmd_doctor)
+
+    p = sub.add_parser("clean", help="Remove the project directory on the cluster.")
+    p.add_argument("--env", action="store_true", help="Remove only the environment.")
+    p.add_argument("-y", "--yes", action="store_true", help="Do not ask.")
+    p.set_defaults(func=cmd_clean)
     return parser
 
 
@@ -611,6 +903,8 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     args.command = command
     try:
+        global DRY_RUN
+        DRY_RUN = args.dry_run
         config = load_config(args.project, args.host, args.remote_dir, args.config)
         if args.no_multiplex:
             config.multiplex = False
@@ -621,4 +915,8 @@ def main(argv: list[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    # Import the module under its real name: run as __main__, the other
+    # remote_* modules would see a second copy with its own DRY_RUN.
+    from slurm_script_generator.remote import main as _main
+
+    sys.exit(_main())
