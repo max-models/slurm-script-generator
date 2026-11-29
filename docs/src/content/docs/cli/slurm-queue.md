@@ -357,3 +357,18 @@ comprehensive examples covering:
 - Submitting a parameter sweep and waiting for results
 - Analysing job history with `SAcct`
 - End-to-end workflow from script generation to completion
+
+---
+
+## Running on a cluster from your laptop
+
+`slurm-queue`, `slurm-stats`, `slurm-history` and `slurm-wait` take `--host` to
+run the same `squeue`, `sacct` and `scancel` calls on a cluster over ssh, and
+`--remote` to use the host from `SLURM_REMOTE_HOST` or `slurm-remote.json` (see
+[slurm-remote](/cli/slurm-remote/)). `--me` then means your user name on the
+cluster.
+
+```bash
+slurm-queue --host user@login.cluster.example --me
+slurm-history --remote --me --days 7
+```
