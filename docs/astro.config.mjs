@@ -28,6 +28,7 @@ export default defineDocs({
 			items: [
 				{ label: 'generate-slurm-script', slug: 'cli/generate-slurm-script' },
 				{ label: 'slurm-template', slug: 'cli/slurm-template' },
+				{ label: 'slurm-remote', slug: 'cli/slurm-remote' },
 				{ label: 'slurm-queue and friends', slug: 'cli/slurm-queue' },
 			],
 		},
