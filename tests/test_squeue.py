@@ -1820,9 +1820,11 @@ def test_current_user_remote(remote_cluster):
     assert run.call_count == 1
     failed = type("R", (), {"returncode": 1, "stdout": "", "stderr": "no"})
     remote_cluster.set_remote(RemoteConfig(host="other"))
-    with patch.object(remote_cluster, "_run_slurm", return_value=failed):
-        with pytest.raises(RuntimeError, match="whoami"):
-            remote_cluster.current_user()
+    with (
+        patch.object(remote_cluster, "_run_slurm", return_value=failed),
+        pytest.raises(RuntimeError, match="whoami"),
+    ):
+        remote_cluster.current_user()
 
 
 def test_queue_refresh_over_ssh(remote_cluster):

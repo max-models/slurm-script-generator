@@ -524,7 +524,7 @@ def _fmt_duration(seconds: float) -> str:
 
 
 _REMOTE = None  # RemoteConfig | None: run the SLURM programs over ssh
-_REMOTE_USER: Optional[str] = None
+_REMOTE_USER: str | None = None
 
 
 def set_remote(config) -> None:
@@ -546,13 +546,14 @@ def _slurm_available(program: str) -> bool:
     return _REMOTE is not None or shutil.which(program) is not None
 
 
-def _run_slurm(cmd: List[str], **kwargs) -> "subprocess.CompletedProcess":
+def _run_slurm(cmd: list[str], **kwargs) -> "subprocess.CompletedProcess":
     """Run a SLURM command locally, or on the remote cluster if one is set."""
     if _REMOTE is not None:
         from slurm_script_generator.remote import ssh_command
 
         cmd = ssh_command(_REMOTE, shlex.join(cmd))
-    return subprocess.run(cmd, **kwargs)
+    kwargs.setdefault("check", False)
+    return subprocess.run(cmd, **kwargs)  # noqa: PLW1510
 
 
 def current_user() -> str:
