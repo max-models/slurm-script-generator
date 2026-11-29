@@ -453,3 +453,34 @@ generate-slurm-script -h
                             script (default: False)
       --submit              Submit the generated script to the scheduler (requires
                             --output-path to be specified) (default: False)
+
+## Run directories as a job array
+
+A scan is a set of run directories with the same resource request. `RunSet`
+submits them as one job array, records in each directory which task it was
+given to, and only sends again what is neither finished nor in the queue:
+
+``` python
+from pathlib import Path
+
+from slurm_script_generator import RunSet, SlurmScript
+
+script = SlurmScript(
+    nodes=1,
+    ntasks_per_node=16,
+    time="02:00:00",
+    custom_commands=["srun ./solver input.txt > result.txt"],  # run in each directory
+)
+runs = RunSet(
+    sorted(Path("scan").glob("case_*")),
+    script,
+    name="scan",
+    is_finished=lambda d: (d / "result.txt").exists(),
+)
+runs.submit(throttle=8)  # one sbatch: --array=1-N%8
+print(runs)              # finished / RUNNING / PENDING / FAILED / TIMEOUT / new per run
+runs.submit()            # later: only the runs that failed or timed out
+```
+
+`task_states(job_id)` gives the state of every task of an array. See the
+[tutorial](https://max-models.github.io/slurm-script-generator/tutorials/03-run-directories/).
