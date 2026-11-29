@@ -14,6 +14,17 @@ def done(stdout="", returncode=0, stderr=""):
     return SimpleNamespace(stdout=stdout, returncode=returncode, stderr=stderr)
 
 
+@pytest.fixture(autouse=True)
+def no_real_streams():
+    """Never start a real ``tail -F`` over ssh in a test."""
+    with (
+        patch.object(remote.subprocess, "Popen") as popen,
+        patch.object(remote, "FOLLOW_GRACE", 0),
+    ):
+        popen.return_value.wait.return_value = 0
+        yield popen
+
+
 @pytest.fixture
 def config():
     return RemoteConfig(host="cluster", remote_dir="~/work")
@@ -150,7 +161,7 @@ def test_wait_polls_until_final(config):
     ):
         state = remote.wait(config, 1, sleep=sleeps.append, report=seen.append)
     assert state == "COMPLETED"
-    assert sleeps == [30, 30, 30]
+    assert sleeps == [15, 15, 15]
     assert len(seen) == 3
 
 
@@ -296,6 +307,9 @@ def test_run_needs_something_to_run(tmp_path, capsys):
 def test_run_ctrl_c_cancels_job(tmp_path, no_cancel):
     flags = ["--no-cancel"] if no_cancel else []
     with (
+        patch.object(remote, "sync", return_value=0),
+        patch("slurm_script_generator.remote_env.ensure_env"),
+        patch("slurm_script_generator.remote_session.active_session", return_value=None),
         patch.object(remote, "submit", return_value=9),
         patch.object(remote, "wait", side_effect=KeyboardInterrupt),
         patch.object(remote, "cancel", return_value=0) as cancel,
