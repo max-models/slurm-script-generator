@@ -1,5 +1,6 @@
 import fnmatch
 import os
+import shlex
 import shutil
 import subprocess
 import sys
@@ -180,7 +181,7 @@ def job_states(
         parsed = _base_job_id(str(jid))
         if parsed is not None:
             states.setdefault(parsed, None)
-    if not states or not shutil.which("sacct"):
+    if not states or not _slurm_available("sacct"):
         return states
 
     cmd = [
@@ -192,7 +193,7 @@ def job_states(
         "--parsable2",
     ]
     try:
-        result = subprocess.run(
+        result = _run_slurm(
             cmd, capture_output=True, text=True, check=False, timeout=timeout
         )
     except (OSError, subprocess.SubprocessError):
@@ -359,10 +360,10 @@ def task_states(
         ("squeue", ["--noheader", "-j", id_list, "--format=%i|%T"]),
     ]
     for program, arguments in commands:
-        if not shutil.which(program):
+        if not _slurm_available(program):
             continue
         try:
-            result = subprocess.run(
+            result = _run_slurm(
                 [program, *arguments],
                 capture_output=True,
                 text=True,
@@ -522,11 +523,88 @@ def _fmt_duration(seconds: float) -> str:
     return f"{h:02d}:{m:02d}:{s:02d}"
 
 
+_REMOTE = None  # RemoteConfig | None: run the SLURM programs over ssh
+_REMOTE_USER: Optional[str] = None
+
+
+def set_remote(config) -> None:
+    """Run all SLURM programs on a cluster over ssh instead of locally.
+
+    Parameters
+    ----------
+    config : RemoteConfig or None
+        The cluster to use (see :mod:`slurm_script_generator.remote`), or
+        ``None`` to go back to the local SLURM installation.
+    """
+    global _REMOTE, _REMOTE_USER
+    _REMOTE = config
+    _REMOTE_USER = None
+
+
+def _slurm_available(program: str) -> bool:
+    """Whether *program* can be run: always, over ssh; else if it is installed."""
+    return _REMOTE is not None or shutil.which(program) is not None
+
+
+def _run_slurm(cmd: List[str], **kwargs) -> "subprocess.CompletedProcess":
+    """Run a SLURM command locally, or on the remote cluster if one is set."""
+    if _REMOTE is not None:
+        from slurm_script_generator.remote import ssh_command
+
+        cmd = ssh_command(_REMOTE, shlex.join(cmd))
+    return subprocess.run(cmd, **kwargs)
+
+
 def current_user() -> str:
-    """Return the current OS username (as ``whoami``/``$USER`` would report it)."""
+    """Return the current username (as ``whoami``/``$USER`` would report it).
+
+    With a remote cluster set, this is the user name on the cluster.
+    """
+    global _REMOTE_USER
+    if _REMOTE is not None:
+        if _REMOTE_USER is None:
+            host = _REMOTE.host
+            if "@" in host:
+                _REMOTE_USER = host.split("@", 1)[0]
+            else:
+                result = _run_slurm(["whoami"], capture_output=True, text=True)
+                if result.returncode != 0 or not result.stdout.strip():
+                    raise RuntimeError(f"whoami failed: {result.stderr.strip()}")
+                _REMOTE_USER = result.stdout.strip()
+        return _REMOTE_USER
     import getpass
 
     return getpass.getuser()
+
+
+def add_remote_arguments(parser) -> None:
+    """Add ``--host`` and ``--remote`` to *parser*."""
+    parser.add_argument(
+        "--host",
+        metavar="HOST",
+        default=None,
+        help="Run on this cluster over ssh instead of locally.",
+    )
+    parser.add_argument(
+        "--remote",
+        action="store_true",
+        help=(
+            "Run on the cluster from SLURM_REMOTE_HOST or slurm-remote.json "
+            "over ssh instead of locally."
+        ),
+    )
+
+
+def apply_remote_arguments(args, parser) -> None:
+    """Activate the remote cluster chosen with ``--host`` or ``--remote``."""
+    if not (args.host or args.remote):
+        return
+    from slurm_script_generator.remote import load_config
+
+    try:
+        set_remote(load_config(".", host=args.host))
+    except ValueError as error:
+        parser.error(str(error))
 
 
 def _resolve_user(user: Optional[str], me: bool) -> Optional[str]:
@@ -593,7 +671,7 @@ class SQueue:
         if self._default_partition:
             cmd += ["--partition", self._default_partition]
 
-        result = subprocess.run(cmd, capture_output=True, text=True)
+        result = _run_slurm(cmd, capture_output=True, text=True)
         if result.returncode != 0:
             raise RuntimeError(f"squeue failed: {result.stderr.strip()}")
 
@@ -896,7 +974,7 @@ class SQueue:
             return []
 
         cmd = ["scancel"] + [str(i) for i in ids]
-        result = subprocess.run(cmd, capture_output=True, text=True)
+        result = _run_slurm(cmd, capture_output=True, text=True)
         if result.returncode != 0:
             raise RuntimeError(f"scancel failed: {result.stderr.strip()}")
 
@@ -1526,7 +1604,7 @@ class SAcct:
         if self._partition:
             cmd += ["--partition", self._partition]
 
-        result = subprocess.run(cmd, capture_output=True, text=True)
+        result = _run_slurm(cmd, capture_output=True, text=True)
         if result.returncode != 0:
             raise RuntimeError(f"sacct failed: {result.stderr.strip()}")
 
@@ -1943,7 +2021,9 @@ def main() -> None:
         help="Skip the confirmation prompt when used with --cancel.",
     )
 
+    add_remote_arguments(parser)
     args = parser.parse_args()
+    apply_remote_arguments(args, parser)
     user = current_user() if args.me else args.user
 
     if args.cancel and not any(
@@ -2020,7 +2100,9 @@ def main_stats() -> None:
         help="Filter to this partition.",
     )
 
+    add_remote_arguments(parser)
     args = parser.parse_args()
+    apply_remote_arguments(args, parser)
     user = current_user() if args.me else args.user
     try:
         q = SQueue(user=user, partition=args.partition)
@@ -2096,7 +2178,9 @@ def main_history() -> None:
         help="Filter to this partition.",
     )
 
+    add_remote_arguments(parser)
     args = parser.parse_args()
+    apply_remote_arguments(args, parser)
     user = current_user() if args.me else args.user
     try:
         acct = SAcct(user=user, days=args.days, partition=args.partition)
@@ -2189,7 +2273,9 @@ def main_wait() -> None:
         "--quiet", "-q", action="store_true", help="Suppress progress messages."
     )
 
+    add_remote_arguments(parser)
     args = parser.parse_args()
+    apply_remote_arguments(args, parser)
     user = current_user() if args.me else args.user
     if args.job_name is None and args.job_id is None and user is None:
         parser.error("Specify at least one of: --job-name, --job-id, --user, --me")

@@ -1,5 +1,6 @@
 """Tests for the SQueue class (uses mocked squeue output)."""
 
+import sys
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -1766,3 +1767,99 @@ def test_task_states_tolerates_missing_and_failing_commands():
         ),
     ):
         assert task_states(1001) == {1001: {1: "TIMEOUT"}}
+
+
+# ---------------------------------------------------------------------------
+# Remote (ssh) mode
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture
+def remote_cluster():
+    from slurm_script_generator import squeue as sq
+    from slurm_script_generator.remote import RemoteConfig
+
+    sq.set_remote(RemoteConfig(host="me@cluster"))
+    yield sq
+    sq.set_remote(None)
+
+
+def test_run_slurm_goes_through_ssh(remote_cluster):
+    with patch.object(remote_cluster.subprocess, "run") as run:
+        remote_cluster._run_slurm(["squeue", "--format=%i|%T"], text=True)
+    command = run.call_args[0][0]
+    assert command[0] == "ssh" and "me@cluster" in command
+    assert command[-1] == "squeue '--format=%i|%T'"
+
+
+def test_run_slurm_is_local_without_remote():
+    from slurm_script_generator import squeue as sq
+
+    with patch.object(sq.subprocess, "run") as run:
+        sq._run_slurm(["squeue"])
+    assert run.call_args[0][0] == ["squeue"]
+
+
+def test_remote_skips_local_which_check(remote_cluster):
+    with patch.object(remote_cluster.shutil, "which", return_value=None):
+        assert remote_cluster._slurm_available("sacct")
+    remote_cluster.set_remote(None)
+    with patch.object(remote_cluster.shutil, "which", return_value=None):
+        assert not remote_cluster._slurm_available("sacct")
+
+
+def test_current_user_remote(remote_cluster):
+    assert remote_cluster.current_user() == "me"
+    from slurm_script_generator.remote import RemoteConfig
+
+    remote_cluster.set_remote(RemoteConfig(host="alias"))
+    done = type("R", (), {"returncode": 0, "stdout": "bob\n", "stderr": ""})
+    with patch.object(remote_cluster, "_run_slurm", return_value=done) as run:
+        assert remote_cluster.current_user() == "bob"
+        assert remote_cluster.current_user() == "bob"  # cached
+    assert run.call_count == 1
+    failed = type("R", (), {"returncode": 1, "stdout": "", "stderr": "no"})
+    remote_cluster.set_remote(RemoteConfig(host="other"))
+    with patch.object(remote_cluster, "_run_slurm", return_value=failed):
+        with pytest.raises(RuntimeError, match="whoami"):
+            remote_cluster.current_user()
+
+
+def test_queue_refresh_over_ssh(remote_cluster):
+    done = type("R", (), {"returncode": 0, "stdout": "", "stderr": ""})
+    with patch.object(remote_cluster.subprocess, "run", return_value=done) as run:
+        remote_cluster.SQueue(user="x")
+    assert run.call_args[0][0][0] == "ssh"
+
+
+def test_cli_host_flag_sets_remote(monkeypatch):
+    from slurm_script_generator import squeue as sq
+
+    seen = {}
+
+    class Stop(Exception):
+        pass
+
+    def fake_refresh(self, *a, **k):
+        seen["remote"] = sq._REMOTE
+        raise Stop
+
+    monkeypatch.setattr(sq.SQueue, "__init__", fake_refresh)
+    monkeypatch.setattr(sys, "argv", ["slurm-queue", "--host", "me@h"])
+    try:
+        with pytest.raises(Stop):
+            sq.main()
+        assert seen["remote"].host == "me@h"
+    finally:
+        sq.set_remote(None)
+
+
+def test_cli_remote_without_host_errors(monkeypatch, tmp_path, capsys):
+    from slurm_script_generator import squeue as sq
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("SLURM_REMOTE_HOST", raising=False)
+    monkeypatch.setattr(sys, "argv", ["slurm-stats", "--remote"])
+    with pytest.raises(SystemExit):
+        sq.main_stats()
+    assert "No host" in capsys.readouterr().err
