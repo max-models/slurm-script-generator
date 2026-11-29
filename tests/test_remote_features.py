@@ -437,7 +437,11 @@ def test_run_in_session_uses_srun(config, project):
     with patch.object(remote, "run", return_value=done(returncode=3)) as run:
         assert remote_session.run_in_session(config, project, 12, "echo\n") == 3
     command = run.call_args[0][0]
-    assert "srun --jobid=12 --overlap --whole bash -s" in command[-1]
+    assert "srun --jobid=12 --overlap --whole /bin/bash -s" in command[-1]
+    config.shebang = "#!/bin/bash -l"
+    with patch.object(remote, "run", return_value=done()) as run:
+        remote_session.run_in_session(config, project, 12, "echo\n")
+    assert run.call_args[0][0][-1].endswith("/bin/bash -l -s")
     assert run.call_args[1]["input_text"] == "echo\n"
 
 

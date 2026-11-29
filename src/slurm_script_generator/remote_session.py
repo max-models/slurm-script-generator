@@ -69,7 +69,12 @@ def run_in_session(
         The exit code of the script.
     """
     target = core.remote_quote(core.project_path(config, project_dir))
-    srun = " ".join(["srun", f"--jobid={job_id}", *config.srun_options, "bash -s"])
+    # bash -s ignores the script's shebang, so pass its interpreter and options
+    # (e.g. "/bin/bash -l", where `module` needs a login shell) explicitly.
+    interpreter = config.shebang.removeprefix("#!").strip() or "/bin/bash"
+    srun = " ".join(
+        ["srun", f"--jobid={job_id}", *config.srun_options, f"{interpreter} -s"]
+    )
     command = core.ssh_command(config, f"cd {target} && {srun}")
     return core.run(command, input_text=text).returncode
 
