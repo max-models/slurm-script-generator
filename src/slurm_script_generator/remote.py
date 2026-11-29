@@ -55,8 +55,6 @@ FINAL_STATES = frozenset(
     }
 )
 
-RUN_SCRIPT = ".slurm-remote-run.sh"
-
 
 @dataclass
 class RemoteConfig:
@@ -68,6 +66,7 @@ class RemoteConfig:
         excludes: rsync exclude patterns for the sync.
         setup: Shell lines (``module load ...``) put before a command given to
             ``run``.
+        use_gitignore: Whether the sync also skips what ``.gitignore`` ignores.
         multiplex: Whether to reuse one ssh connection for all calls.
         poll_interval: Seconds between status checks while waiting.
     """
@@ -76,6 +75,7 @@ class RemoteConfig:
     remote_dir: str = DEFAULT_REMOTE_DIR
     excludes: list[str] = field(default_factory=lambda: list(DEFAULT_EXCLUDES))
     setup: list[str] = field(default_factory=list)
+    use_gitignore: bool = True
     multiplex: bool = True
     poll_interval: int = 30
 
@@ -179,6 +179,7 @@ def rsync_command(
     excludes: list[str],
     delete: bool = False,
     files: list[str] | None = None,
+    gitignore: bool = False,
 ) -> list[str]:
     """Build an rsync command that uses the shared ssh options."""
     command = [
@@ -191,29 +192,42 @@ def rsync_command(
         command.append("--delete")
     for pattern in excludes:
         command += ["--exclude", pattern]
+    if gitignore:
+        # Per-directory merge of .gitignore files, like git itself.
+        command += ["--filter", ":- .gitignore"]
     if files:
         command.append("--relative")
     command += [source, destination]
     return command
 
 
-def run(command: list[str], capture: bool = False) -> subprocess.CompletedProcess:
+def run(
+    command: list[str], capture: bool = False, input_text: str | None = None
+) -> subprocess.CompletedProcess:
     """Run a command, optionally capturing text output.
 
     Raises:
         RuntimeError: If the executable (ssh or rsync) is not installed.
     """
     try:
-        return subprocess.run(command, text=True, capture_output=capture, check=False)
+        return subprocess.run(
+            command, text=True, capture_output=capture, check=False, input=input_text
+        )
     except FileNotFoundError as error:
         raise RuntimeError(f"{command[0]} not found on this machine.") from error
 
 
 def remote_run(
-    config: RemoteConfig, remote_command: str
+    config: RemoteConfig, remote_command: str, input_text: str | None = None
 ) -> subprocess.CompletedProcess:
-    """Run a command over ssh and capture its output."""
-    return run(ssh_command(config, remote_command), capture=True)
+    """Run a command over ssh and capture its output.
+
+    Args:
+        config: The remote configuration.
+        remote_command: The shell command to run on the cluster.
+        input_text: Text to send to the command's standard input.
+    """
+    return run(ssh_command(config, remote_command), capture=True, input_text=input_text)
 
 
 def sync(config: RemoteConfig, project_dir: str, delete: bool = False) -> int:
@@ -234,6 +248,7 @@ def sync(config: RemoteConfig, project_dir: str, delete: bool = False) -> int:
         f"{config.host}:{target}/",
         config.excludes,
         delete=delete,
+        gitignore=config.use_gitignore,
     )
     return run(command).returncode
 
@@ -269,15 +284,21 @@ def make_command_script(script_text: str, command: str, setup: list[str]) -> str
 
 
 def submit(
-    config: RemoteConfig, project_dir: str, script: str, delete: bool = False
+    config: RemoteConfig,
+    project_dir: str,
+    script: str | None = None,
+    delete: bool = False,
+    script_text: str | None = None,
 ) -> int:
-    """Sync the project and submit *script* there.
+    """Sync the project and submit a batch script there.
 
     Args:
         config: The remote configuration.
         project_dir: Local project directory.
         script: Path of the batch script, relative to *project_dir*.
         delete: Remove remote files that no longer exist locally.
+        script_text: The text of a batch script to submit through standard
+            input instead of *script*, so that no file is created anywhere.
 
     Returns:
         The job id.
@@ -288,13 +309,30 @@ def submit(
     if sync(config, project_dir, delete=delete) != 0:
         raise RuntimeError("rsync failed.")
     target = project_path(config, project_dir)
+    if script_text is None:
+        if script is None:
+            raise ValueError("Give a script path or the text of a script.")
+        sbatch = f"sbatch --parsable {shlex.quote(script)}"
+    else:
+        sbatch = "sbatch --parsable"
     result = remote_run(
-        config,
-        f"cd {remote_quote(target)} && sbatch --parsable {shlex.quote(script)}",
+        config, f"cd {remote_quote(target)} && {sbatch}", input_text=script_text
     )
     if result.returncode != 0:
         raise RuntimeError(f"sbatch failed: {result.stderr.strip()}")
     return parse_job_id(result.stdout)
+
+
+def cancel(config: RemoteConfig, job_id: int) -> int:
+    """Cancel a job on the cluster.
+
+    Returns:
+        The exit code of scancel.
+    """
+    result = remote_run(config, f"scancel {job_id}")
+    if result.returncode != 0:
+        print(result.stderr.strip(), file=sys.stderr)
+    return result.returncode
 
 
 def job_state(config: RemoteConfig, job_id: int) -> str:
@@ -414,20 +452,65 @@ def cmd_fetch(args, config) -> int:
     return fetch(config, args.project, args.paths)
 
 
-def cmd_run(args, config) -> int:
-    """Handle ``slurm-remote run``: sync, submit, wait, show the log, fetch."""
-    script = args.script
+def build_run_script(args, config) -> tuple[str | None, str | None]:
+    """Decide what ``run`` submits.
+
+    Args:
+        args: The parsed ``run`` arguments.
+        config: The remote configuration, for its ``setup`` lines.
+
+    Returns:
+        A pair ``(script path, script text)`` of which exactly one is set: the
+        path of an unchanged script in the project, or the text of a script
+        built from the pragmas of the script (if given), the ``--sbatch``
+        options and the command after ``--``.
+
+    Raises:
+        ValueError: If neither a script, options nor a command is given.
+    """
+    sbatch_args = shlex.split(args.sbatch) if args.sbatch else []
+    if not args.command and not sbatch_args:
+        if not args.script:
+            raise ValueError("Give a script, --sbatch options or a command after --.")
+        return args.script, None
+
+    from slurm_script_generator.main import add_args_to_script
+    from slurm_script_generator.main import build_parser as build_pragma_parser
+    from slurm_script_generator.slurm_script import SlurmScript
+
+    if args.script:
+        script = SlurmScript.read_script(path=os.path.join(args.project, args.script))
+    else:
+        script = SlurmScript()
+    add_args_to_script(script, build_pragma_parser().parse_args(sbatch_args))
+    text = script.to_string(include_header=False)
     if args.command:
-        with open(os.path.join(args.project, script)) as handle:
-            text = handle.read()
-        script = RUN_SCRIPT
-        with open(os.path.join(args.project, script), "w") as handle:
-            handle.write(
-                make_command_script(text, shlex.join(args.command), config.setup)
-            )
-    job_id = submit(config, args.project, script, delete=args.delete)
+        text = make_command_script(text, shlex.join(args.command), config.setup)
+    return None, text
+
+
+def cmd_cancel(args, config) -> int:
+    """Handle ``slurm-remote cancel``."""
+    return cancel(config, args.job_id)
+
+
+def cmd_run(args, config) -> int:
+    """Handle ``slurm-remote run``: sync, submit, wait, show the log, fetch.
+
+    Ctrl-C while waiting cancels the job, unless ``--no-cancel`` is given.
+    """
+    script, text = build_run_script(args, config)
+    job_id = submit(config, args.project, script, delete=args.delete, script_text=text)
     print(f"Submitted job {job_id}", flush=True)
-    state = wait(config, job_id)
+    try:
+        state = wait(config, job_id)
+    except KeyboardInterrupt:
+        if args.no_cancel:
+            print(f"\nInterrupted: job {job_id} keeps running.", flush=True)
+        else:
+            print(f"\nInterrupted: cancelling job {job_id}.", flush=True)
+            cancel(config, job_id)
+        return 130
     log = job_log_path(config, args.project, job_id)
     run(ssh_command(config, f"tail -n {args.lines} {remote_quote(log)}"))
     if args.fetch:
@@ -473,6 +556,10 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("-n", "--lines", type=int, default=50)
     p.set_defaults(func=cmd_logs)
 
+    p = sub.add_parser("cancel", help="Cancel a job.")
+    p.add_argument("job_id", type=int)
+    p.set_defaults(func=cmd_cancel)
+
     p = sub.add_parser("fetch", help="Fetch files from the remote project.")
     p.add_argument("paths", nargs="+", help="Paths relative to the project.")
     p.set_defaults(func=cmd_fetch)
@@ -482,10 +569,21 @@ def build_parser() -> argparse.ArgumentParser:
         help="Sync, submit, wait for the job, show its log and fetch results.",
         description=(
             "Submit SCRIPT and wait for it. Give a command after '--' to run "
-            "it with the script's #SBATCH pragmas instead of the script body."
+            "it with the script's #SBATCH pragmas (and --sbatch options) "
+            "instead of the script body. Ctrl-C cancels the job."
         ),
     )
-    p.add_argument("script", help="Batch script, relative to the project.")
+    p.add_argument("script", nargs="?", help="Batch script, relative to the project.")
+    p.add_argument(
+        "--sbatch",
+        metavar="OPTIONS",
+        help=(
+            "Resources as generate-slurm-script options in one quoted string, "
+            "e.g. --sbatch '--nodes 1 --time 00:10:00 --partition dbg'; added "
+            "to the pragmas of SCRIPT, if given."
+        ),
+    )
+    p.add_argument("--no-cancel", action="store_true", help="Keep the job on Ctrl-C.")
     p.add_argument("--delete", action="store_true", help="Delete remote extras.")
     p.add_argument("--fetch", nargs="+", default=[], help="Paths to fetch afterwards.")
     p.add_argument("-n", "--lines", type=int, default=50, help="Log lines to show.")

@@ -130,17 +130,13 @@ def add_misc_options(parser: argparse.ArgumentParser) -> None:
     )
 
 
-def main():
-    """Main entry point for the SLURM script generator CLI.
-
-    Parses command-line arguments, constructs a SlurmScript object, and handles input/output operations.
-
-    Parameters
-    ----------
+def build_parser() -> argparse.ArgumentParser:
+    """Build the argument parser of ``generate-slurm-script``.
 
     Returns
     -------
-
+    argparse.ArgumentParser
+        A parser with one option per pragma plus the miscellaneous options.
     """
     parser = argparse.ArgumentParser(
         description="Slurm job submission options",
@@ -183,6 +179,66 @@ def main():
     # Add the other options
     add_misc_options(parser=parser)
 
+    return parser
+
+
+# Options of generate-slurm-script that do not describe the job itself.
+NON_JOB_OPTIONS = frozenset(
+    {
+        "export_json",
+        "input",
+        "output_path",
+        "no_header",
+        "submit",
+        "read_script",
+    }
+)
+
+
+def add_args_to_script(slurm_script: SlurmScript, sbatch_args: argparse.Namespace):
+    """Add the pragmas and parameters of parsed arguments to a script.
+
+    Parameters
+    ----------
+    slurm_script : SlurmScript
+        The script to extend, in place.
+    sbatch_args : argparse.Namespace
+        Arguments parsed with :func:`build_parser`.
+    """
+    for arg_varname in vars(sbatch_args):
+        if arg_varname in NON_JOB_OPTIONS:
+            continue
+        value = getattr(sbatch_args, arg_varname)
+        if value is None:
+            continue
+        if value is False:
+            continue
+        if isinstance(value, list) and len(value) == 0:
+            continue
+        if pragmas.PragmaFactory.is_valid_pragma_key(arg_varname):
+            pragma = pragmas.PragmaFactory.create_pragma(
+                key=arg_varname,
+                value=value,
+            )
+            slurm_script.add_pragma(pragma=pragma)
+        else:
+            slurm_script.add_param(arg_varname, value)
+
+
+def main():
+    """Main entry point for the SLURM script generator CLI.
+
+    Parses command-line arguments, constructs a SlurmScript object, and handles input/output operations.
+
+    Parameters
+    ----------
+
+    Returns
+    -------
+
+    """
+    parser = build_parser()
+
     # Parse the arguments
     sbatch_args = parser.parse_args()
 
@@ -211,24 +267,7 @@ def main():
     else:
         slurm_script = SlurmScript()
 
-    # Convert the remaining arguments to pragmas or other SlurmScript parameters
-    for arg_varname in vars(sbatch_args):
-        value = getattr(sbatch_args, arg_varname)
-        # print(f"Processing argument {arg_varname} with value {value}")
-        if value is None:
-            continue
-        if value is False:
-            continue
-        if isinstance(value, list) and len(value) == 0:
-            continue
-        if pragmas.PragmaFactory.is_valid_pragma_key(arg_varname):
-            pragma = pragmas.PragmaFactory.create_pragma(
-                key=arg_varname,
-                value=value,
-            )
-            slurm_script.add_pragma(pragma=pragma)
-        else:
-            slurm_script.add_param(arg_varname, value)
+    add_args_to_script(slurm_script, sbatch_args)
 
     if path_json_out is not None:
         slurm_script.to_json(path=path_json_out)

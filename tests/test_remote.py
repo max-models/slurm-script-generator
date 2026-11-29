@@ -228,10 +228,131 @@ def test_main_run_with_command(tmp_path, state, code):
             ]
         )
     assert result == code
-    assert submit.call_args[0][2] == remote.RUN_SCRIPT
-    text = (tmp_path / remote.RUN_SCRIPT).read_text()
+    assert submit.call_args[0][2] is None
+    text = submit.call_args[1]["script_text"]
     assert "#SBATCH --nodes=2" in text and "pytest -x" in text
+    assert "srun x" not in text
+    assert not (tmp_path / ".slurm-remote-run.sh").exists()
     fetch.assert_called_once()
+
+
+def test_run_inline_resources_without_script(tmp_path):
+    with (
+        patch.object(remote, "submit", return_value=9) as submit,
+        patch.object(remote, "wait", return_value="COMPLETED"),
+        patch.object(remote, "job_log_path", return_value="/l.out"),
+        patch.object(remote, "run", return_value=done()),
+    ):
+        code = remote.main(
+            [
+                "--host",
+                "c",
+                "--project",
+                str(tmp_path),
+                "run",
+                "--sbatch",
+                "--nodes 1 --time 00:10:00",
+                "--",
+                "echo",
+                "hi there",
+            ]
+        )
+    assert code == 0
+    text = submit.call_args[1]["script_text"]
+    assert "#SBATCH --nodes=1" in text and "#SBATCH --time=00:10:00" in text
+    assert "echo 'hi there'" in text
+
+
+def test_run_sbatch_options_extend_script(tmp_path):
+    (tmp_path / "job.sh").write_text("#!/bin/bash\n#SBATCH --nodes=2\nsrun x\n")
+    with (
+        patch.object(remote, "submit", return_value=9) as submit,
+        patch.object(remote, "wait", return_value="COMPLETED"),
+        patch.object(remote, "job_log_path", return_value="/l.out"),
+        patch.object(remote, "run", return_value=done()),
+    ):
+        remote.main(
+            [
+                "--host",
+                "c",
+                "--project",
+                str(tmp_path),
+                "run",
+                "job.sh",
+                "--sbatch",
+                "--time 00:05:00",
+            ]
+        )
+    text = submit.call_args[1]["script_text"]
+    assert "--nodes=2" in text and "--time=00:05:00" in text and "srun x" in text
+
+
+def test_run_needs_something_to_run(tmp_path, capsys):
+    assert remote.main(["--host", "c", "--project", str(tmp_path), "run"]) == 1
+    assert "Give a script" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("no_cancel", [False, True])
+def test_run_ctrl_c_cancels_job(tmp_path, no_cancel):
+    flags = ["--no-cancel"] if no_cancel else []
+    with (
+        patch.object(remote, "submit", return_value=9),
+        patch.object(remote, "wait", side_effect=KeyboardInterrupt),
+        patch.object(remote, "cancel", return_value=0) as cancel,
+    ):
+        code = remote.main(
+            ["--host", "c", "--project", str(tmp_path), "run", "j.sh", *flags]
+        )
+    assert code == 130
+    assert cancel.called is not no_cancel
+
+
+def test_cancel(config, capsys):
+    with patch.object(remote, "remote_run", return_value=done()) as rrun:
+        assert remote.cancel(config, 5) == 0
+    assert rrun.call_args[0][1] == "scancel 5"
+    with patch.object(
+        remote, "remote_run", return_value=done(returncode=1, stderr="nope")
+    ):
+        assert remote.cancel(config, 5) == 1
+    assert "nope" in capsys.readouterr().err
+
+
+def test_main_cancel(tmp_path):
+    with patch.object(remote, "cancel", return_value=0) as cancel:
+        code = remote.main(["--host", "c", "--project", str(tmp_path), "cancel", "4"])
+    assert code == 0 and cancel.call_args[0][1] == 4
+
+
+def test_submit_script_text_goes_through_stdin(config, tmp_path):
+    with (
+        patch.object(remote, "sync", return_value=0),
+        patch.object(remote, "remote_run", return_value=done("8\n")) as rrun,
+    ):
+        job = remote.submit(config, str(tmp_path), script_text="#!/bin/bash\n")
+    assert job == 8
+    assert rrun.call_args[0][1].endswith("&& sbatch --parsable")
+    assert rrun.call_args[1]["input_text"] == "#!/bin/bash\n"
+    with pytest.raises(ValueError), patch.object(remote, "sync", return_value=0):
+        remote.submit(config, str(tmp_path))
+
+
+def test_rsync_gitignore_filter(config):
+    plain = remote.rsync_command(config, "a/", "h:b/", [])
+    assert "--filter" not in plain
+    cmd = remote.rsync_command(config, "a/", "h:b/", [], gitignore=True)
+    assert cmd[cmd.index("--filter") + 1] == ":- .gitignore"
+
+
+def test_sync_uses_gitignore_setting(config, tmp_path):
+    for flag in (True, False):
+        config.use_gitignore = flag
+        with (
+            patch.object(remote, "run", return_value=done()) as run,
+            patch.object(remote, "remote_run", return_value=done()),
+        ):
+            remote.sync(config, str(tmp_path))
+        assert ("--filter" in run.call_args[0][0]) is flag
 
 
 def test_main_run_without_command_uses_script(tmp_path):
@@ -243,3 +364,4 @@ def test_main_run_without_command_uses_script(tmp_path):
     ):
         code = remote.main(["--host", "c", "--project", str(tmp_path), "run", "job.sh"])
     assert code == 0 and submit.call_args[0][2] == "job.sh"
+    assert submit.call_args[1]["script_text"] is None

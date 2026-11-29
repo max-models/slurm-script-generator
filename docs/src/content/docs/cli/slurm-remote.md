@@ -10,6 +10,7 @@ results back. Everything runs through SLURM, never on the login node.
 ```bash
 slurm-remote --host mycluster run job.sh --fetch out
 slurm-remote --host mycluster run job.sh -- pytest -x tests/
+slurm-remote --host mycluster run --sbatch '--nodes 1 --time 00:10:00' -- pytest -x
 ```
 
 ---
@@ -25,6 +26,7 @@ The host and remote directory come from, in order of precedence, the flags
   "host": "mycluster",
   "remote_dir": "~/scratch",
   "excludes": [".git", ".venv", "__pycache__"],
+  "use_gitignore": true,
   "setup": ["module load python-waterboa", "source ~/venvs/dev/bin/activate"],
   "poll_interval": 30
 }
@@ -40,15 +42,25 @@ given to `run`.
 
 | Command | What it does |
 |---------|--------------|
-| `sync [--delete]` | Rsync the project to the cluster (`.git`, `.venv`, caches and build output are excluded by default). |
+| `sync [--delete]` | Rsync the project to the cluster. `.git`, `.venv`, caches and build output are excluded by default, and so is everything your `.gitignore` files ignore (`"use_gitignore": false` turns that off). |
 | `submit SCRIPT` | Sync, `sbatch` the script and print the job id. |
 | `status JOB_ID` | Print the job state, from `squeue` or else `sacct`. |
 | `logs JOB_ID [-f] [-n N]` | Show, or follow, the job's stdout file. |
 | `fetch PATH...` | Copy files from the remote project directory back, keeping their layout. |
-| `run SCRIPT [--fetch PATH...] [-- COMMAND]` | Sync, submit, wait, show the log tail and fetch. Exits non-zero unless the job completed. |
+| `cancel JOB_ID` | Cancel a job with `scancel`. |
+| `run [SCRIPT] [--sbatch OPTIONS] [--fetch PATH...] [-- COMMAND]` | Sync, submit, wait, show the log tail and fetch. Exits non-zero unless the job completed. |
 
-With `-- COMMAND`, `run` keeps the `#SBATCH` pragmas of the script but runs your
-command (after the `setup` lines) instead of the script body.
+`run` needs a script, `--sbatch` options or a command. `--sbatch` takes any
+`generate-slurm-script` options in one quoted string and adds them to the
+pragmas of `SCRIPT`, or builds the whole script if there is none. With
+`-- COMMAND`, `run` keeps the pragmas but runs your command (after the `setup`
+lines) instead of the script body. The script is sent to `sbatch` through
+standard input, so no file is created in your project or on the cluster. The
+command is quoted as separate arguments: use `-- bash -c '...'` for shell
+syntax such as `$(...)` or pipes.
+
+Ctrl-C while `run` is waiting cancels the job, so no forgotten job keeps
+running; give `--no-cancel` to leave it running.
 
 ---
 
