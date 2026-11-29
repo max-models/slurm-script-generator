@@ -323,7 +323,7 @@ def job_log_path(config: RemoteConfig, project_dir: str, job_id: int) -> str:
     return f"{project_path(config, project_dir)}/slurm-{job_id}.out"
 
 
-def wait(config: RemoteConfig, job_id: int, sleep=time.sleep, report=print) -> str:
+def wait(config: RemoteConfig, job_id: int, sleep=time.sleep, report=None) -> str:
     """Poll a job until it reaches a final state.
 
     Args:
@@ -335,6 +335,7 @@ def wait(config: RemoteConfig, job_id: int, sleep=time.sleep, report=print) -> s
     Returns:
         The final state.
     """
+    report = report or (lambda message: print(message, flush=True))
     last = None
     while True:
         state = job_state(config, job_id)
@@ -425,7 +426,7 @@ def cmd_run(args, config) -> int:
                 make_command_script(text, shlex.join(args.command), config.setup)
             )
     job_id = submit(config, args.project, script, delete=args.delete)
-    print(f"Submitted job {job_id}")
+    print(f"Submitted job {job_id}", flush=True)
     state = wait(config, job_id)
     log = job_log_path(config, args.project, job_id)
     run(ssh_command(config, f"tail -n {args.lines} {remote_quote(log)}"))
