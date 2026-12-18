@@ -1,7 +1,7 @@
 // @ts-check
-// The shared max-models docs setup (@max-models/starlight-theme): served at
+// The shared max-models docs setup (@max-models/maxpages): served at
 // https://max-models.github.io/slurm-script-generator/, with math, the API reference and a link check.
-import { defineDocs } from '@max-models/starlight-theme';
+import { defineDocs } from '@max-models/maxpages';
 
 export default defineDocs({
 	repo: 'slurm-script-generator',

@@ -16,7 +16,7 @@ The site in `docs/` is built with [Astro](https://astro.build/) and
 
 The configuration (`defineDocs` in `docs/astro.config.mjs`), the look, the header, the notebook
 tool and the build workflow come from the shared
-[starlight-theme](https://github.com/max-models/starlight-theme) of the max-models projects;
+[maxpages](https://github.com/max-models/maxpages) of the max-models projects;
 change them there, and update the version in `docs/package.json` and
 `.github/workflows/docs.yml` to pick up a new release.
 

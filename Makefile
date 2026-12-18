@@ -1,5 +1,5 @@
 # README (Quarto) and the documentation site (docs/, Astro + Starlight).
-# Notebook tool: starlight-notebooks, from @max-models/starlight-theme (docs/node_modules).
+# Notebook tool: starlight-notebooks, from @max-models/maxpages (docs/node_modules).
 PYTHON ?= .venv/bin/python
 DOCS_ENV = DOCS_PYTHON=$(abspath $(PYTHON))
 NOTEBOOKS = cd docs && $(DOCS_ENV) npx starlight-notebooks
