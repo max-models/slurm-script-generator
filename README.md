@@ -478,8 +478,8 @@ runs = RunSet(
     is_finished=lambda d: (d / "result.txt").exists(),
 )
 runs.submit(throttle=8)  # one sbatch: --array=1-N%8
-print(runs)              # finished / RUNNING / PENDING / FAILED / TIMEOUT / new per run
-runs.submit()            # later: only the runs that failed or timed out
+print(runs)  # finished / RUNNING / PENDING / FAILED / TIMEOUT / new per run
+runs.submit()  # later: only the runs that failed or timed out
 ```
 
 `task_states(job_id)` gives the state of every task of an array. See the

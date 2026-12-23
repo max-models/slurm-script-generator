@@ -81,6 +81,15 @@ class Pragma:
     action: str | None = None
     default: str | None = None
 
+    def _validate_value(self, value: Any) -> None:
+        """Raise ``ValueError`` if *value* is malformed for this pragma.
+
+        No-op by default; individual pragma classes override this to catch
+        mistakes (e.g. a malformed ``--time``) at construction time rather
+        than only when ``sbatch`` rejects the generated script.
+        """
+        return
+
     def __init__(self, value: str):
         """Initialize the Pragma with a value, converting it to the correct type if possible.
 
@@ -103,15 +112,6 @@ class Pragma:
     def is_flag(self) -> bool:
         """Whether this pragma is a valueless switch such as ``--hold``."""
         return self.action == "store_true"
-
-    def _validate_value(self, value: Any) -> None:
-        """Raise ``ValueError`` if *value* is malformed for this pragma.
-
-        No-op by default; individual pragma classes override this to catch
-        mistakes (e.g. a malformed ``--time``) at construction time rather
-        than only when ``sbatch`` rejects the generated script.
-        """
-        return
 
     def to_dict(self) -> dict[str, Any]:
         """ """
