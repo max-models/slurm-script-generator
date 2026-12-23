@@ -32,6 +32,9 @@ class FakeSlurm:
         self.scripts = []
         self.next_job = 4242
 
+    def programs(self):
+        return [c[0] for c in self.calls]
+
     def __call__(self, cmd, **kwargs):
         self.calls.append(cmd)
         if cmd[0] == "sbatch":
@@ -45,9 +48,6 @@ class FakeSlurm:
         if cmd[0] == "scancel":
             return _result()
         raise AssertionError(f"unexpected command {cmd}")
-
-    def programs(self):
-        return [c[0] for c in self.calls]
 
 
 def _patched(fake, available=("sbatch", "sacct", "squeue", "scancel")):

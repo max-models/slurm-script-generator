@@ -539,9 +539,9 @@ class SlurmScript:
         if path is None:
             return
         assert isinstance(path, str)
-        assert os.path.isfile(
-            path
-        ), f"Inlined script '{path}' does not exist or is not a file."
+        assert os.path.isfile(path), (
+            f"Inlined script '{path}' does not exist or is not a file."
+        )
         with open(path, "r") as f:
             for line in f.readlines():
                 self._custom_commands.append(line.strip())
@@ -810,6 +810,46 @@ class SlurmScript:
         if verbose:
             print(f"SLURM script saved to: {path}")
 
+    def _tail_job_output(self, job_id: int) -> None:
+        """Follow this job's configured standard-output file until it finishes."""
+        output = next(
+            (pragma.value for pragma in self.pragmas if pragma.arg_varname == "output"),
+            None,
+        )
+        if output is None:
+            raise ValueError(
+                "tail=True requires an output path configured with --output"
+            )
+
+        job_name = next(
+            (
+                pragma.value
+                for pragma in self.pragmas
+                if pragma.arg_varname == "job_name"
+            ),
+            "",
+        )
+        output_path = str(output).replace("%%", "%")
+        output_path = output_path.replace("%j", str(job_id)).replace(
+            "%x", str(job_name)
+        )
+
+        # -F retries until Slurm creates the file and follows a replacement file.
+        tail_process = subprocess.Popen(["tail", "-F", output_path])
+        try:
+            # Import locally so submitting jobs does not make queue support a
+            # prerequisite for callers that do not request tailing.
+            from slurm_script_generator.squeue import SQueue
+
+            SQueue().wait_until_done(job_id=job_id, poll_interval=1, verbose=False)
+        finally:
+            tail_process.terminate()
+            try:
+                tail_process.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                tail_process.kill()
+                tail_process.wait()
+
     def submit_job(self, path: str, verbose: bool = False, tail: bool = False) -> int:
         """Submit the SLURM script as a job using sbatch.
 
@@ -850,46 +890,6 @@ class SlurmScript:
         if tail:
             self._tail_job_output(job_id)
         return job_id
-
-    def _tail_job_output(self, job_id: int) -> None:
-        """Follow this job's configured standard-output file until it finishes."""
-        output = next(
-            (pragma.value for pragma in self.pragmas if pragma.arg_varname == "output"),
-            None,
-        )
-        if output is None:
-            raise ValueError(
-                "tail=True requires an output path configured with --output"
-            )
-
-        job_name = next(
-            (
-                pragma.value
-                for pragma in self.pragmas
-                if pragma.arg_varname == "job_name"
-            ),
-            "",
-        )
-        output_path = str(output).replace("%%", "%")
-        output_path = output_path.replace("%j", str(job_id)).replace(
-            "%x", str(job_name)
-        )
-
-        # -F retries until Slurm creates the file and follows a replacement file.
-        tail_process = subprocess.Popen(["tail", "-F", output_path])
-        try:
-            # Import locally so submitting jobs does not make queue support a
-            # prerequisite for callers that do not request tailing.
-            from slurm_script_generator.squeue import SQueue
-
-            SQueue().wait_until_done(job_id=job_id, poll_interval=1, verbose=False)
-        finally:
-            tail_process.terminate()
-            try:
-                tail_process.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                tail_process.kill()
-                tail_process.wait()
 
     @staticmethod
     def from_dict(data: dict[str, Any]) -> "SlurmScript":

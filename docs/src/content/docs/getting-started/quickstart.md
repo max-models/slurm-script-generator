@@ -38,7 +38,9 @@ script.save("job.sh")
 import subprocess
 from slurm_script_generator.squeue import SQueue
 
-result = subprocess.run(["sbatch", "job.sh"], capture_output=True, text=True, check=True)
+result = subprocess.run(
+    ["sbatch", "job.sh"], capture_output=True, text=True, check=True
+)
 job_id = int(result.stdout.strip().split()[-1])
 
 states = SQueue().wait_until_done(job_id=job_id)
@@ -58,11 +60,11 @@ SQueue().wait_until_done(job_name="train_*", check=True)
 ```python
 from slurm_script_generator.squeue import job_state, job_states
 
-state = job_state(job_id)          # 'COMPLETED', 'FAILED', 'TIMEOUT', ...
+state = job_state(job_id)  # 'COMPLETED', 'FAILED', 'TIMEOUT', ...
 if state == "FAILED":
     raise RuntimeError(f"job {job_id} failed")
 
-job_states([12345, 12346])         # one sacct call for many jobs
+job_states([12345, 12346])  # one sacct call for many jobs
 # {12345: 'COMPLETED', 12346: 'FAILED'}
 ```
 
@@ -76,8 +78,8 @@ configured, `sacct` missing, or the job not yet recorded) — treat that as
 from slurm_script_generator.squeue import SQueue
 
 q = SQueue()
-q.cancel(job_id=job_id)          # a single job (or a list of IDs)
-q.cancel(job_name="train_*")     # every job matching a glob
+q.cancel(job_id=job_id)  # a single job (or a list of IDs)
+q.cancel(job_name="train_*")  # every job matching a glob
 q.cancel(user="alice", state="PD")  # only alice's pending jobs
 ```
 
