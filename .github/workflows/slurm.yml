@@ -1,5 +1,8 @@
 name: Slurm
 
+# Starting Slurm takes minutes: a pull request into devel runs this only if it changes the test on Slurm,
+# the package's modules for it or this workflow; the nightly run of devel always.
+
 on:
   push:
     branches:
@@ -7,9 +10,32 @@ on:
       - devel
   # any base: a stacked pull request targets the branch below it
   pull_request:
+  schedule:
+    - cron: "21 2 * * *" # does nothing if devel did not change
+  workflow_dispatch: # everything, on any branch
+
+concurrency:
+  group: slurm-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
 
 jobs:
+  plan:
+    permissions:
+      actions: read
+      contents: read
+    uses: max-models/template-python/.github/workflows/shared_plan.yml@devel
+    with:
+      paths: >-
+        .github/workflows/slurm.yml tests/integration
+        src/slurm_script_generator/runs.py src/slurm_script_generator/slurm_script.py
+        src/slurm_script_generator/pragmas.py
+
   template_scripts:
+    needs: plan
+    if: needs.plan.outputs.level != 'none' && needs.plan.outputs.touched == 'true'
     runs-on: ubuntu-latest
     # For the action to work, you have to supply a mysql
     # service as defined below.
@@ -46,16 +72,27 @@ jobs:
   # The one check that a PR into devel requires: it fails unless every job above passed.
   slurm-ok:
     if: always()
-    needs: [template_scripts]
+    needs: [plan, template_scripts]
     runs-on: ubuntu-latest
     permissions: {}
     steps:
       - name: Check that every job passed
         env:
           RESULTS: ${{ toJSON(needs) }}
-          MAY_SKIP: ""
+          MAY_SKIP: ${{ needs.plan.outputs.level != 'full' && 'template_scripts' || '' }}
         run: |
           echo "$RESULTS" | jq -r 'to_entries[] | "\(.key): \(.value.result)"'
           echo "$RESULTS" | jq -e --arg skip "$MAY_SKIP" 'all(to_entries[];
             .value.result == "success"
             or (.value.result == "skipped" and (.key | IN($skip | split(" ")[]))))' > /dev/null
+
+  # An issue when the full tests of devel fail, closed when they pass again.
+  report:
+    if: always() && github.event_name != 'pull_request' && !contains(fromJSON('["light", "none"]'), needs.plan.outputs.level)
+    needs: [plan, template_scripts]
+    permissions:
+      actions: read
+      issues: write
+    uses: max-models/template-python/.github/workflows/shared_failure_issue.yml@devel
+    with:
+      results: ${{ toJSON(needs) }}

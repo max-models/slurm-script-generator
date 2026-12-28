@@ -1,5 +1,8 @@
 name: Testing
 
+# A pull request into devel and a push to devel test the oldest and the newest Python; a pull request
+# into main and the nightly run of devel every Python.
+
 on:
   push:
     branches:
@@ -7,16 +10,34 @@ on:
       - devel
   # any base: a stacked pull request targets the branch below it
   pull_request:
+  schedule:
+    - cron: "25 2 * * *" # does nothing if devel did not change
+  workflow_dispatch: # everything, on any branch
+
+concurrency:
+  group: tests-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
 
 jobs:
+  plan:
+    permissions:
+      actions: read
+      contents: read
+    uses: max-models/template-python/.github/workflows/shared_plan.yml@devel
+
   build:
+    needs: plan
+    if: needs.plan.outputs.level != 'none'
     runs-on: ubuntu-latest
 
     strategy:
       fail-fast: false
       matrix:
         # Every version the package claims to support in pyproject.toml.
-        python-version: ['3.10', '3.11', '3.12', '3.13']
+        python-version: ${{ fromJSON(needs.plan.outputs.level == 'light' && '["3.10", "3.13"]' || '["3.10", "3.11", "3.12", "3.13"]') }}
 
     steps:
       # Checkout the repository
@@ -69,6 +90,8 @@ jobs:
         env:
           CI: true
   test-build:
+    needs: plan
+    if: needs.plan.outputs.level != 'none'
     runs-on: ubuntu-latest
 
     steps:
@@ -91,16 +114,27 @@ jobs:
   # The one check that a PR into devel requires: it fails unless every job above passed.
   tests-ok:
     if: always()
-    needs: [build, test-build]
+    needs: [plan, build, test-build]
     runs-on: ubuntu-latest
     permissions: {}
     steps:
       - name: Check that every job passed
         env:
           RESULTS: ${{ toJSON(needs) }}
-          MAY_SKIP: ""
+          MAY_SKIP: ${{ needs.plan.outputs.level == 'none' && 'build test-build' || '' }}
         run: |
           echo "$RESULTS" | jq -r 'to_entries[] | "\(.key): \(.value.result)"'
           echo "$RESULTS" | jq -e --arg skip "$MAY_SKIP" 'all(to_entries[];
             .value.result == "success"
             or (.value.result == "skipped" and (.key | IN($skip | split(" ")[]))))' > /dev/null
+
+  # An issue when the full tests of devel fail, closed when they pass again.
+  report:
+    if: always() && github.event_name != 'pull_request' && !contains(fromJSON('["light", "none"]'), needs.plan.outputs.level)
+    needs: [plan, build, test-build]
+    permissions:
+      actions: read
+      issues: write
+    uses: max-models/template-python/.github/workflows/shared_failure_issue.yml@devel
+    with:
+      results: ${{ toJSON(needs) }}

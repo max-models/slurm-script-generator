@@ -9,6 +9,9 @@ on:
     branches: ["main", "devel"]
   # any base: a stacked pull request targets the branch below it
   pull_request:
+  # A pull request into devel and a push to devel run only the notebooks that changed, this run all.
+  schedule:
+    - cron: "19 4 * * *"
   workflow_dispatch:
 
 permissions:
@@ -24,6 +27,7 @@ jobs:
   docs:
     uses: max-models/maxpages/.github/workflows/docs.yml@v0
     with:
+      nightly: true
       # stable-branch: main  # deploy the latest release at /<repo>/ and devel at /<repo>/dev/
       smoke-paths: |
         getting-started/installation/index.html
@@ -55,3 +59,14 @@ jobs:
           echo "$RESULTS" | jq -e --arg skip "$MAY_SKIP" 'all(to_entries[];
             .value.result == "success"
             or (.value.result == "skipped" and (.key | IN($skip | split(" ")[]))))' > /dev/null
+
+  # An issue when the build or the deployment of devel fails, closed when it works again.
+  report:
+    if: always() && github.event_name != 'pull_request'
+    needs: [docs]
+    permissions:
+      actions: read
+      issues: write
+    uses: max-models/template-python/.github/workflows/shared_failure_issue.yml@devel
+    with:
+      results: ${{ toJSON(needs) }}
